@@ -35,7 +35,7 @@ def espera_designacion(a: dict) -> bool:
 
 def estado_inicial(aplicativo: str, actor: dict | None = None) -> str:
     if actor and espera_designacion(actor):
-        return E_PEND_DESIG  # primero Cíclope lo envía a TI para que asigne el número
+        return E_PEND_DESIG  # primero Designación APC registra el Itop; luego Cíclope asigna el número
     return E_PEND_CICLOPE if aplicativo == APP_CICLOPE else E_SOLICITADA
 
 
@@ -98,9 +98,17 @@ def aplicar_accion(store, filas: list[dict], accion: str, usuario: dict,
             nuevo = E_REVISION
             upd["responsable_hermes"] = usuario["nombre"]
         elif accion == "itop":
-            # Cíclope envía un actor Designado a TI con el código (número de Itop)
+            # Designación APC registra el número de Itop: pasa a Cíclope para que asigne la identificación
             nuevo = E_ITOP
             upd["numero_itop"] = datos.get("numero_itop", "")
+            for dest, nombre_dest in datos.get("avisar_a", []):
+                avisos.append({"id": _secrets.token_hex(6), "fecha": ts, "usuario_destino": dest,
+                               "nombre_destino": nombre_dest, "tipo": "Designado por identificar",
+                               "radicado": row["radicado"], "lote": row.get("lote", ""),
+                               "nombre_organizacion": row.get("nombre_organizacion", ""),
+                               "mensaje": f"Se registró el Itop {upd['numero_itop']}. Asígnale el número de "
+                                          "identificación en la Bandeja de Cíclope.",
+                               "leido": "NO", "fecha_lectura": ""})
         elif accion == "creado_hermes":
             nuevo = E_PEND_CICLOPE if row["aplicativo"] == APP_AMBOS else E_CREADO
             upd.update({"codigo_hermes": datos.get("codigo_hermes", ""), "fecha_creado_hermes": ts,
@@ -112,7 +120,7 @@ def aplicar_accion(store, filas: list[dict], accion: str, usuario: dict,
             upd.update({"codigo_ciclope": datos.get("codigo_ciclope", ""), "fecha_creado_ciclope": ts,
                         "responsable_ciclope": usuario["nombre"]})
         elif accion == "asignar_id":
-            # GIT de TI asigna el número a un actor Designado: pasa a Hermes (o a Cíclope si solo se crea allá)
+            # Cíclope asigna el número a un actor Designado: pasa a Hermes (o a creación en Cíclope si solo va allá)
             nuevo = E_PEND_CICLOPE if row.get("aplicativo") == APP_CICLOPE else E_SOLICITADA
             upd.update({"identificacion": datos.get("identificacion", ""), "responsable_ti": usuario["nombre"],
                         "fecha_id_ti": ts})
@@ -121,7 +129,7 @@ def aplicar_accion(store, filas: list[dict], accion: str, usuario: dict,
                                "nombre_destino": nombre_dest, "tipo": "Identificación asignada",
                                "radicado": row["radicado"], "lote": row.get("lote", ""),
                                "nombre_organizacion": row.get("nombre_organizacion", ""),
-                               "mensaje": f"TI asignó la identificación {datos.get('identificacion', '')}. "
+                               "mensaje": f"Se asignó la identificación {datos.get('identificacion', '')}. "
                                           + ("Ya se puede crear en Cíclope." if nuevo == E_PEND_CICLOPE
                                              else "Ya se puede crear en Hermes."),
                                "leido": "NO", "fecha_lectura": ""})
@@ -141,7 +149,7 @@ def aplicar_accion(store, filas: list[dict], accion: str, usuario: dict,
         if nuevo in (E_DEVUELTA, E_CREADO, E_ANULADA) and row.get("usuario_solicitante"):
             avisos.append(_aviso(row, nuevo, observacion))
         if accion in ("creado_hermes", "creado_ciclope") and row.get("tipo_identificacion") == TI_DESIGNADO:
-            # El GIT de TI sigue los actores Designado a los que asignó número
+            # Designación APC sigue los actores Designado a los que registró el Itop
             texto = ("quedó creado en todos los sistemas." if nuevo == E_CREADO else
                      "quedó creado en Hermes y pasó a creación en Cíclope.")
             ident = upd.get("identificacion") or row.get("identificacion", "")
@@ -176,10 +184,10 @@ def reenviar_corregida(store, row: dict, nuevos_datos: dict, usuario: dict, come
 
 ETIQUETA_ACCION = {
     "tomar": "Tomada en revisión",
-    "itop": "Itop en trámite",
+    "itop": "Itop registrado (designación APC)",
     "creado_hermes": "Creado en Hermes",
     "creado_ciclope": "Creado en Cíclope",
-    "asignar_id": "Identificación asignada por TI",
+    "asignar_id": "Identificación asignada (Cíclope)",
     "devolver": "Devuelta al solicitante",
     "anular": "Anulada",
 }

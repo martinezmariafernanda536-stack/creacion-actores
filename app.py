@@ -49,7 +49,7 @@ from core import bitacora as bit  # noqa: E402
 from core.historico import leer_historico  # noqa: E402
 from core.flujo import (  # noqa: E402
     aplicar_accion, crear_solicitudes, dias_sin_movimiento, paso_actual, pasos_ruta,
-    reenviar_corregida,
+    espera_designacion, reenviar_corregida,
 )
 from core.storage import crear_store, diagnosticar_conexion  # noqa: E402
 from core import sesion as ses  # noqa: E402
@@ -265,7 +265,7 @@ def paso(n: int, titulo: str, descripcion: str = ""):
 
 
 ETIQUETAS = {
-    "numero_itop": "Número de Itop", "responsable_ti": "Asignó TI", "fecha_id_ti": "Fecha asignación TI",
+    "numero_itop": "Número de Itop", "responsable_ti": "Asignó la identificación (Cíclope)", "fecha_id_ti": "Fecha de asignación",
     "fecha_creado_hermes": "Creado en Hermes", "fecha_creado_ciclope": "Creado en Cíclope",
     "radicado": "Radicado", "lote": "Lote", "nombre_organizacion": "Organización",
     "tipo_identificacion": "Tipo de identificación", "identificacion": "Identificación", "pais": "País",
@@ -852,8 +852,8 @@ def formulario_solicitud():
     tipo_id = c2.selectbox("Tipo de identificación *", TIPOS_IDENTIFICACION, key=k("tipo_id"),
                            help="NIT: organizaciones colombianas o extranjeras domiciliadas en Colombia (10 dígitos "
                                 "con dígito de verificación). NIE o NIF: organizaciones extranjeras no domiciliadas, "
-                                "con el número de su país. Designado APC: cuando no tiene número y lo asigna TI.")
-    ident = c3.text_input("Identificación (la asigna TI)" if tipo_id == TI_DESIGNADO else "Identificación *",
+                                "con el número de su país. Designado APC: cuando no tiene número: Designación APC registra el Itop y Cíclope asigna el número.")
+    ident = c3.text_input("Identificación (la asigna Cíclope)" if tipo_id == TI_DESIGNADO else "Identificación *",
                           key=k("ident"), disabled=tipo_id == TI_DESIGNADO,
                           placeholder="Sin puntos, guiones ni caracteres especiales",
                           help="Solo letras y números: sin puntos, guiones, espacios ni caracteres especiales. "
@@ -1086,7 +1086,7 @@ def pagina_mis():
         st.info("No tienes solicitudes registradas.")
         return
     c = st.columns(4)
-    c[0].metric("En trámite", int(mias["estado"].isin(COLA_HERMES + COLA_CICLOPE).sum()))
+    c[0].metric("En trámite", int(mias["estado"].isin([e for e in ESTADOS_ABIERTOS if e != E_DEVUELTA]).sum()))
     c[1].metric("Devueltas", int((mias["estado"] == E_DEVUELTA).sum()))
     c[2].metric("Creadas", int((mias["estado"] == E_CREADO).sum()))
     c[3].metric("Total", len(mias))
@@ -1269,12 +1269,24 @@ def pagina_bandeja(rol: str):
     cola_bandeja(rol, df)
 
 
+def cola_rol(df: pd.DataFrame, rol: str) -> pd.DataFrame:
+    """Solicitudes en la bandeja de un rol. «Itop en trámite» se reparte: los Designado que esperan su número
+    están en Cíclope (que les asigna la identificación); el resto, en Hermes."""
+    espera = (df["tipo_identificacion"] == TI_DESIGNADO) & (df["identificacion"].fillna("").astype(str).str.strip() == "")
+    itop = df["estado"] == E_ITOP
+    if rol == ROL_HERMES:
+        return df[df["estado"].isin(COLA_HERMES) & ~(itop & espera)]
+    if rol == ROL_CICLOPE:
+        return df[(df["estado"] == E_PEND_CICLOPE) | (itop & espera)]
+    return df[(df["estado"] == E_PEND_DESIG) & (df["tipo_identificacion"] == TI_DESIGNADO)]
+
+
 @st.fragment
 def cola_bandeja(rol: str, df: pd.DataFrame):
     """La tabla y la gestión se actualizan solas al filtrar o seleccionar, sin recargar toda la página."""
     marcar_actividad()
     es_hermes = rol == ROL_HERMES
-    cola = df[df["estado"].isin(COLA_HERMES if es_hermes else COLA_CICLOPE)].copy()
+    cola = cola_rol(df, rol).copy()
     if cola.empty:
         st.success("No hay solicitudes pendientes en esta bandeja.")
         return
@@ -1336,14 +1348,15 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
                 ejecutar(filas, "tomar")
             if b[1].button("Marcar creadas en Hermes", use_container_width=True):
                 if any(f["tipo_identificacion"] == TI_DESIGNADO and not f["identificacion"] for f in filas):
-                    st.error("Hay actores Designado que aún no tienen la identificación asignada por TI: "
+                    st.error("Hay actores Designado que aún no tienen la identificación asignada por Cíclope: "
                              "quítalos de la selección.")
                 else:
                     ejecutar(filas, "creado_hermes")
         else:
             if b[0].button("Marcar creadas en Cíclope", use_container_width=True):
-                if any(f["estado"] == E_PEND_DESIG for f in filas):
-                    st.error("Hay actores que esperan designación APC: primero envíalos a TI, uno por uno.")
+                if any(espera_designacion(f) for f in filas):
+                    st.error("Hay actores Designado que esperan su número de identificación: asígnalo uno por uno "
+                             "y quítalos de la selección.")
                 else:
                     ejecutar(filas, "creado_ciclope")
         st.caption("Para registrar códigos o devolver, selecciona una sola fila.")
@@ -1368,14 +1381,13 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
         with t1:
             espera_ti = r["tipo_identificacion"] == TI_DESIGNADO and not r["identificacion"]
             if espera_ti:
-                st.info("Este actor es **Designado APC Colombia - GIT de TI** y aún no tiene número. Cíclope lo "
-                        "envía a TI, TI asigna el número y luego llega aquí para crearlo."
-                        + (" Ya está en la Bandeja de TI." if r["estado"] == E_ITOP else ""),
+                st.info("Este actor es **Designado APC Colombia - GIT de TI** y aún no tiene número. Designación APC "
+                        "registra el Itop, Cíclope le asigna el número y luego llega aquí para crearlo.",
                         icon=":material/hourglass_top:")
             else:
                 with st.form("f_creado_h"):
                     if r["tipo_identificacion"] == TI_DESIGNADO:
-                        st.markdown(f"Identificación asignada por TI: **{r['identificacion']}**")
+                        st.markdown(f"Identificación asignada por Cíclope: **{r['identificacion']}**")
                     codigo = st.text_input("Código o ID asignado en Hermes (opcional)")
                     destino = "Pendiente en Cíclope" if r["aplicativo"] == APP_AMBOS else "Creado"
                     st.caption(f"Pasará a: **{destino}**")
@@ -1387,26 +1399,15 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
             if r["estado"] != E_SOLICITADA:
                 st.caption("Ya está en revisión.")
             if r["tipo_identificacion"] == TI_DESIGNADO and r["identificacion"]:
-                st.caption(f"TI ya asignó la identificación **{r['identificacion']}**"
+                st.caption(f"Ya se asignó la identificación **{r['identificacion']}**"
                            + (f" ({r.get('responsable_ti')}, {str(r.get('fecha_id_ti'))[:16]})."
                               if r.get("responsable_ti") else "."))
         with t3:
             form_devolucion(r)
-    elif r["estado"] == E_PEND_DESIG:
-        t1, t2 = st.tabs(["Enviar a TI (designación APC)", "Devolver"])
+    elif r["estado"] == E_ITOP and espera_designacion(r):
+        t1, t2 = st.tabs(["Asignar identificación", "Devolver"])
         with t1:
-            with st.form("f_itop"):
-                st.markdown("**Este actor es Designado APC Colombia - GIT de TI y no tiene número.** Registra el "
-                            "código para que TI le asigne la identificación.")
-                itop = st.text_input("Código (número de Itop) *", r.get("numero_itop", ""))
-                destino = "Hermes" if r["aplicativo"] != APP_CICLOPE else "Cíclope"
-                st.caption(f"Pasará a la **Bandeja de TI**. Cuando TI asigne el número, irá a **{destino}**"
-                           + (" y, después de crearse allí, volverá a Cíclope." if r["aplicativo"] == APP_AMBOS else "."))
-                if st.form_submit_button("Enviar a TI", type="primary"):
-                    if not limpiar_texto(itop):
-                        st.error("Escribe el código para enviarlo a TI.")
-                    else:
-                        ejecutar([r], "itop", datos={"numero_itop": limpiar_texto(itop)})
+            form_asignar_id(r, df)
         with t2:
             form_devolucion(r)
     else:
@@ -1421,21 +1422,21 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
 
 
 def pagina_bandeja_ti():
-    encabezado("Bandeja de TI", "Actores «Designado APC Colombia - GIT de TI» que esperan su número de "
-               "identificación. Llegan desde la Bandeja de Cíclope; al asignarles el número pasan a Hermes para crearse.")
+    encabezado("Bandeja de Designación APC", "Actores «Designado APC Colombia - GIT de TI» que llegan del formulario "
+               "sin número. Aquí se registra el Itop; luego Cíclope les asigna el número, Hermes los crea y vuelven a Cíclope.")
     df = leer(TAB_SOLICITUDES)
     designados = df[df["tipo_identificacion"] == TI_DESIGNADO]
-    cola = designados[designados["estado"] == E_ITOP].copy()
-    en_ciclope = designados[designados["estado"] == E_PEND_DESIG]
+    cola = designados[designados["estado"] == E_PEND_DESIG].copy()
+    en_ciclope = designados[(designados["estado"] == E_ITOP) & (designados["identificacion"].fillna("") == "")]
     m = st.columns(3)
-    m[0].metric("Por asignar", len(cola))
-    m[1].metric("En Cíclope, aún sin enviar a TI", len(en_ciclope))
+    m[0].metric("Por registrar Itop", len(cola))
+    m[1].metric("En Cíclope, esperando identificación", len(en_ciclope))
     cola["dias"] = dias_sin_movimiento(cola) if not cola.empty else []
     m[2].metric(f"Más de {DIAS_ALERTA} días", int((cola["dias"] > DIAS_ALERTA).sum()) if not cola.empty else 0)
-    t1, t2 = st.tabs([f"Por asignar ({len(cola)})", f"Seguimiento de actores Designado ({len(designados)})"])
+    t1, t2 = st.tabs([f"Por registrar Itop ({len(cola)})", f"Seguimiento de actores Designado ({len(designados)})"])
     with t1:
         if cola.empty:
-            st.success("No hay actores esperando identificación.")
+            st.success("No hay actores esperando el registro del Itop.")
         else:
             cola_ti(cola, df)
     with t2:
@@ -1458,7 +1459,7 @@ def seguimiento_ti(designados: pd.DataFrame):
     if texto:
         v = filtrar_texto(v, texto, ["nombre_organizacion", "identificacion", "radicado", "lote"])
     v = v.sort_values("fecha_actualizacion", ascending=False)
-    tabla(v[["radicado", "nombre_organizacion", "identificacion", "estado", "responsable_ti", "fecha_id_ti",
+    tabla(v[["radicado", "nombre_organizacion", "numero_itop", "identificacion", "estado", "responsable_ti", "fecha_id_ti",
              "fecha_creado_hermes", "fecha_creado_ciclope"]])
 
 
@@ -1473,33 +1474,55 @@ def cola_ti(cola: pd.DataFrame, df: pd.DataFrame):
                   "dias"]], on_select="rerun", selection_mode="single-row", key=clave_tabla("tabla_ti", v))
     elegidas = filas_elegidas(ev, v)
     if not elegidas:
-        st.caption(":material/touch_app: Marca la casilla de una fila para asignarle el número de identificación.")
+        st.caption(":material/touch_app: Marca la casilla de una fila para registrar su número de Itop.")
         return
     r = v.iloc[elegidas[0]].to_dict()
     with st.container(border=True):
         ficha_actor(r)
-        with st.form("f_asignar_id"):
-            nuevo_id = st.text_input("Número de identificación asignado *",
-                                     placeholder="Solo letras y números, sin puntos, guiones ni caracteres especiales")
-            st.caption("Se guardará en la base de datos y la solicitud pasará a "
-                       + ("la **Bandeja de Cíclope** para crearla." if r["aplicativo"] == APP_CICLOPE else
-                          "la **Bandeja de Hermes** para crearla" + (" y después a Cíclope." if r["aplicativo"] == APP_AMBOS else ".")))
-            if st.form_submit_button("Guardar identificación y enviar", type="primary"):
-                valor = re.sub(r"[\s.\-_/]", "", nuevo_id.strip()).upper()
-                otros = df[(df["identificacion"].astype(str).str.upper() == valor) & (df["radicado"] != r["radicado"])]
-                if not valor:
-                    st.error("Escribe el número de identificación.")
-                elif not re.fullmatch(r"[A-Z0-9]+", valor):
-                    st.error("Solo letras y números, sin puntos, guiones ni caracteres especiales.")
-                elif not otros.empty:
-                    st.error(f"Ese número ya pertenece a otro actor: {otros.iloc[0]['nombre_organizacion']} "
-                             f"(radicado {otros.iloc[0]['radicado']}).")
-                else:
-                    ejecutar([r], "asignar_id", datos={
-                        "identificacion": valor, "avisar_a": usuarios_rol(
-                            leer(TAB_USUARIOS), ROL_CICLOPE if r["aplicativo"] == APP_CICLOPE else ROL_HERMES)})
+        t1, t2 = st.tabs(["Registrar Itop", "Devolver"])
+        with t1:
+            with st.form("f_itop"):
+                st.markdown("**Este actor es Designado APC Colombia - GIT de TI y no tiene número.**")
+                itop = st.text_input("Número de Itop *", r.get("numero_itop", ""))
+                st.caption("Pasará a la **Bandeja de Cíclope** para que le asigne el número de identificación. Después irá a "
+                           + ("creación en **Cíclope**." if r["aplicativo"] == APP_CICLOPE else
+                              "**Hermes**" + (" y, después de crearse allí, volverá a Cíclope." if r["aplicativo"] == APP_AMBOS else ".")))
+                if st.form_submit_button("Registrar Itop y enviar a Cíclope", type="primary"):
+                    if not limpiar_texto(itop):
+                        st.error("Escribe el número de Itop.")
+                    else:
+                        ejecutar([r], "itop", datos={"numero_itop": limpiar_texto(itop),
+                                                     "avisar_a": usuarios_rol(leer(TAB_USUARIOS), ROL_CICLOPE)})
+        with t2:
+            form_devolucion(r)
         with st.expander("Historial"):
             historial_de(r["radicado"])
+
+
+def form_asignar_id(r, df):
+    """Cíclope asigna el número de identificación a un actor Designado que ya tiene Itop."""
+    if r.get("numero_itop"):
+        st.markdown(f"Itop registrado por Designación APC: **{r['numero_itop']}**")
+    with st.form("f_asignar_id"):
+        nuevo_id = st.text_input("Número de identificación asignado *",
+                                 placeholder="Solo letras y números, sin puntos, guiones ni caracteres especiales")
+        st.caption("Se guardará en la base de datos y la solicitud pasará a "
+                   + ("creación aquí en **Cíclope**." if r["aplicativo"] == APP_CICLOPE else
+                      "la **Bandeja de Hermes** para crearla" + (" y después a Cíclope." if r["aplicativo"] == APP_AMBOS else ".")))
+        if st.form_submit_button("Guardar identificación y enviar", type="primary"):
+            valor = re.sub(r"[\s.\-_/]", "", nuevo_id.strip()).upper()
+            otros = df[(df["identificacion"].astype(str).str.upper() == valor) & (df["radicado"] != r["radicado"])]
+            if not valor:
+                st.error("Escribe el número de identificación.")
+            elif not re.fullmatch(r"[A-Z0-9]+", valor):
+                st.error("Solo letras y números, sin puntos, guiones ni caracteres especiales.")
+            elif not otros.empty:
+                st.error(f"Ese número ya pertenece a otro actor: {otros.iloc[0]['nombre_organizacion']} "
+                         f"(radicado {otros.iloc[0]['radicado']}).")
+            else:
+                ejecutar([r], "asignar_id", datos={
+                    "identificacion": valor, "avisar_a": usuarios_rol(
+                        leer(TAB_USUARIOS), ROL_CICLOPE if r["aplicativo"] == APP_CICLOPE else ROL_HERMES)})
 
 
 def form_devolucion(r):
@@ -1561,8 +1584,8 @@ def pagina_consulta():
     c = st.columns(5)
     c[0].metric("Total registros", len(df))
     c[1].metric("Abiertas", len(abiertas))
-    c[2].metric("Pendientes Hermes", int(df["estado"].isin(COLA_HERMES).sum()))
-    c[3].metric("Pendientes Cíclope", int(df["estado"].isin(COLA_CICLOPE).sum()))
+    c[2].metric("Pendientes Hermes", len(cola_rol(df, ROL_HERMES)))
+    c[3].metric("Pendientes Cíclope", len(cola_rol(df, ROL_CICLOPE)))
     c[4].metric(f"Abiertas > {DIAS_ALERTA} días", int((abiertas["dias"] > DIAS_ALERTA).sum()))
 
     c1, c2, c3, c4 = st.columns(4)
@@ -1860,7 +1883,7 @@ def mis_avisos() -> pd.DataFrame:
 def resumen_bandeja(df: pd.DataFrame, rol: str):
     """Detalle de lo que espera en una bandeja: estados, atrasos y correcciones con sus cambios."""
     es_h = rol == ROL_HERMES
-    cola = df[df["estado"].isin(COLA_HERMES if es_h else COLA_CICLOPE)].copy()
+    cola = cola_rol(df, rol).copy()
     corr = df[df.get("correccion_estado", pd.Series("", index=df.index)) == (C_PEND_HERMES if es_h else C_PEND_CICLOPE)]
     nombre = "Hermes" if es_h else "Cíclope"
     with st.container(border=True):
@@ -1910,14 +1933,14 @@ def pagina_avisos():
     if ROL_CICLOPE in ROLES_U:
         resumen_bandeja(df, ROL_CICLOPE)
     if ROL_TI in ROLES_U:
-        pend = df[(df["tipo_identificacion"] == TI_DESIGNADO) & (df["estado"] == E_ITOP)]
+        pend = cola_rol(df, ROL_TI)
         with st.container(border=True):
             c1, c2 = st.columns([3, 1])
-            c1.markdown("#### Bandeja de TI")
+            c1.markdown("#### Bandeja de Designación APC")
             if PAGINAS.get(ROL_TI) is not None:
                 with c2:
-                    st.page_link(PAGINAS[ROL_TI], label="Ir a la Bandeja de TI", icon=":material/arrow_forward:")
-            st.metric("Actores Designado esperando su identificación", len(pend))
+                    st.page_link(PAGINAS[ROL_TI], label="Ir a la Bandeja de Designación APC", icon=":material/arrow_forward:")
+            st.metric("Actores Designado esperando el registro del Itop", len(pend))
     st.markdown("#### Tus avisos")
 
     av = mis_avisos()
@@ -1970,7 +1993,7 @@ if ROL_CICLOPE in ROLES_U:
     PAGINAS[ROL_CICLOPE] = st.Page(bandeja_ciclope, title="Bandeja de Cíclope", icon=":material/inbox:", url_path="ciclope")
     gestion.append(PAGINAS[ROL_CICLOPE])
 if ROL_TI in ROLES_U:
-    PAGINAS[ROL_TI] = st.Page(pagina_bandeja_ti, title="Bandeja de TI", icon=":material/badge:", url_path="ti")
+    PAGINAS[ROL_TI] = st.Page(pagina_bandeja_ti, title="Bandeja de Designación APC", icon=":material/badge:", url_path="ti")
     gestion.append(PAGINAS[ROL_TI])
 if ROLES_U & {ROL_HERMES, ROL_CICLOPE, ROL_TI, ROL_ADMIN}:
     gestion.append(st.Page(pagina_consulta, title="Consulta general", icon=":material/table_view:", url_path="consulta"))

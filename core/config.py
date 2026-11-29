@@ -73,7 +73,7 @@ ROLES_ETIQUETA = {
     ROL_SOLICITANTE: "Solicitante",
     ROL_HERMES: "Creación en Hermes",
     ROL_CICLOPE: "Creación en Cíclope",
-    ROL_TI: "Asignación de identificación (GIT de TI)",
+    ROL_TI: "Designación APC (registro de Itop)",
     ROL_ADMIN: "Administrador",
 }
 
@@ -81,7 +81,7 @@ ROLES_ETIQUETA = {
 # Estados del flujo
 # ---------------------------------------------------------------------------
 E_SOLICITADA = "Solicitud realizada"
-E_PEND_DESIG = "Pendiente designación APC"  # Designado sin número: Cíclope lo envía a TI
+E_PEND_DESIG = "Pendiente designación APC"  # Designado sin número: Designación APC registra el Itop
 E_REVISION = "En revisión"
 E_ITOP = "Itop en trámite"
 E_DEVUELTA = "Devuelta para corrección"
@@ -90,9 +90,12 @@ E_CREADO = "Creado"
 E_ANULADA = "Anulada"
 
 ESTADOS = [E_SOLICITADA, E_PEND_DESIG, E_REVISION, E_ITOP, E_DEVUELTA, E_PEND_CICLOPE, E_CREADO, E_ANULADA]
-COLA_HERMES = [E_SOLICITADA, E_REVISION, E_ITOP]
-COLA_CICLOPE = [E_PEND_CICLOPE, E_PEND_DESIG]
-ESTADOS_ABIERTOS = COLA_HERMES + COLA_CICLOPE + [E_DEVUELTA]
+# Ruta Designado sin número: Designación APC registra el Itop (Pendiente designación APC → Itop en trámite),
+# Cíclope asigna la identificación (Itop en trámite → Hermes), Hermes crea y Cíclope crea.
+COLA_HERMES = [E_SOLICITADA, E_REVISION, E_ITOP]  # en Itop: solo los que no esperan identificación
+COLA_CICLOPE = [E_PEND_CICLOPE, E_ITOP]  # en Itop: solo los Designado que esperan identificación
+COLA_DESIGNACION = [E_PEND_DESIG]
+ESTADOS_ABIERTOS = [E_SOLICITADA, E_PEND_DESIG, E_REVISION, E_ITOP, E_PEND_CICLOPE, E_DEVUELTA]
 
 COLOR_ESTADO = {
     E_SOLICITADA: "#8a6d00",
