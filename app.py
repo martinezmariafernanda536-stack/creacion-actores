@@ -359,7 +359,7 @@ def linea_tiempo(row: dict) -> str:
 
 def filtrar_texto(df: pd.DataFrame, texto: str, cols=("nombre_organizacion", "identificacion", "lote", "radicado")) -> pd.DataFrame:
     """Búsqueda sin distinguir mayúsculas ni tildes."""
-    if not texto:
+    if not texto or df.empty:
         return df
     t = unidecode(texto).lower().strip()
     base = df[list(cols)].astype(str).agg(" ".join, axis=1).map(lambda x: unidecode(x).lower())
@@ -707,7 +707,7 @@ VISTAS = {
     "Solicitante": {ROL_SOLICITANTE},
     "Creación en Hermes": {ROL_SOLICITANTE, ROL_HERMES},
     "Creación en Cíclope": {ROL_SOLICITANTE, ROL_CICLOPE},
-    "Asignación de identificación (GIT de TI)": {ROL_SOLICITANTE, ROL_TI},
+    "Designación APC (registro de Itop)": {ROL_SOLICITANTE, ROL_TI},
 }
 if ROL_ADMIN in ROLES_U:
     with st.sidebar:
