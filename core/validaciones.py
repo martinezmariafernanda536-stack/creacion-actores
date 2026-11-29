@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 import pandas as pd
 from rapidfuzz import fuzz, process
@@ -33,20 +34,38 @@ def validar_nit(nit: str) -> str | None:
     d = solo_digitos(nit)
     if len(d) != 10:
         if len(d) == 9:
-            return (f"El NIT debe tener 10 dígitos, incluido el dígito de verificación. "
-                    f"Para {d} sería {d}{digito_verificacion(d)}.")
+            return ("Falta el dígito de verificación: el NIT debe tener 10 dígitos (los 9 del número más el "
+                    "dígito de verificación). Búscalo en el RUT o en el RUES.")
         return "El NIT debe tener 10 dígitos (9 del número + dígito de verificación)."
     base, dv = d[:9], int(d[9])
-    esperado = digito_verificacion(base)
-    if dv != esperado:
-        return (f"El dígito de verificación no coincide: para {base} debería ser {esperado} "
-                f"(NIT completo {base}{esperado}). Revisa el RUT o el RUES.")
+    if dv != digito_verificacion(base):
+        return "El dígito de verificación no es correcto. Revisa el NIT en el RUT o en el RUES."
     return None
 
 
+# Caracteres que llegan al copiar y pegar desde Word, PDF, páginas web o correos
+_INVISIBLES = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\ufffc\ufffd]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_EQUIVALENTES = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "\u2032": "'", "`": "'", "\u00b4": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u00ab": '"', "\u00bb": '"',
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2212": "-",
+    "\u2022": " ", "\u25cf": " ", "\u25aa": " ", "\u2026": "...",
+})
+
+
 def limpiar_texto(v: str) -> str:
+    """Texto limpio: sin caracteres invisibles ni de control, espacios normales y comillas y guiones simples.
+
+    Se aplica a todo lo que se guarda desde el formulario, para que lo copiado y pegado llegue limpio a las
+    bandejas. Las tildes y la ñ se conservan.
+    """
     # _x000D_ es como Excel guarda un salto de línea (retorno de carro) dentro de una celda
     t = re.sub(r"_x000[DdAa]_", " ", str(v or ""))
+    t = unicodedata.normalize("NFKC", t)          # letras "raras" (de ancho completo, ligaduras) a su forma normal
+    t = _INVISIBLES.sub("", t)
+    t = _CONTROL.sub(" ", t)
+    t = t.translate(_EQUIVALENTES)
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -54,10 +73,45 @@ def normalizar_nombre(nombre: str) -> str:
     """Para comparar nombres: sin tildes, mayúsculas, sin puntuación ni palabras genéricas."""
     s = unidecode(limpiar_texto(nombre)).upper()
     s = re.sub(r"[^A-Z0-9 ]", " ", s)
-    genericas = {"LA", "EL", "DE", "DEL", "LOS", "LAS", "Y", "S", "A", "SAS", "S A",
-                 "LTDA", "THE", "OF", "AND", "FOR"}
+    genericas = {"LA", "EL", "DE", "DEL", "LOS", "LAS", "Y", "E", "EN", "PARA", "POR", "S", "A", "SA", "SAS",
+                 "LTDA", "LIMITADA", "INC", "LLC", "LTD", "CORP", "CO", "GMBH", "EV", "AG", "SL", "SRL", "SPA",
+                 "BV", "NV", "PLC", "ESP", "EU", "THE", "OF", "AND", "FOR", "DES", "DU", "UND", "DER", "DIE"}
     tokens = [t for t in s.split() if t not in genericas]
     return " ".join(tokens)
+
+
+def parecido_nombres(a: str, b: str, **_) -> float:
+    """Qué tan parecidos son dos nombres ya normalizados (0 a 100).
+
+    Toma lo mejor de tres comparaciones:
+    - las mismas palabras en otro orden o con letras cambiadas («Paz Viva Fundacion» / «Fundacion Paz Vida»);
+    - los nombres pegados, sin espacios («GlobalGreen» / «Global Green»);
+    - un nombre contenido en el otro («Paz Viva» / «Fundacion Paz Viva Colombia»), solo si comparten al menos
+      dos palabras con contenido, para no marcar como parecidos nombres que solo comparten «Fondo» o «Asociacion».
+    """
+    if not a or not b:
+        return 0.0
+    puntaje = max(fuzz.token_sort_ratio(a, b), fuzz.ratio(a.replace(" ", ""), b.replace(" ", "")))
+    comunes = set(a.split()) & set(b.split())
+    if len(comunes) >= 2 and len("".join(comunes)) >= 6:
+        puntaje = max(puntaje, fuzz.token_set_ratio(a, b) * 0.95)
+    return puntaje
+
+
+def quitar_tildes(texto: str) -> str:
+    """Quita tildes y diéresis (á→a, ü→u). La ñ se conserva porque es una letra, no una tilde."""
+    salida, previo = [], ""
+    for c in unicodedata.normalize("NFD", str(texto or "")):
+        if unicodedata.combining(c) and not (c == "\u0303" and previo in "nN"):
+            continue
+        salida.append(c)
+        previo = c
+    return unicodedata.normalize("NFC", "".join(salida))
+
+
+def texto_libre(v: str) -> str:
+    """Texto escrito por el solicitante, listo para guardar: limpio y sin tildes."""
+    return quitar_tildes(limpiar_texto(v))
 
 
 def clave_identificacion(tipo: str, ident: str) -> str:
@@ -162,7 +216,7 @@ def validar_actor(a: dict) -> list[str]:
 
 def buscar_duplicados(nombre: str, tipo_id: str, ident: str, solicitudes: pd.DataFrame,
                       actores_ciclope: pd.DataFrame | None = None, excluir_radicado: str = "",
-                      umbral: int = 88) -> pd.DataFrame:
+                      umbral: int = 85) -> pd.DataFrame:
     """Busca coincidencias exactas de identificación y aproximadas de nombre.
 
     Devuelve un DataFrame con: fuente, nombre, identificacion, estado, radicado, coincidencia, puntaje.
@@ -191,11 +245,11 @@ def buscar_duplicados(nombre: str, tipo_id: str, ident: str, solicitudes: pd.Dat
                                        "Misma identificación", 100))
         if nom and len(nom) >= 3:
             nombres = df[col_nom].map(normalizar_nombre)
-            res = process.extract(nom, nombres.to_dict(), scorer=fuzz.token_sort_ratio,
+            res = process.extract(nom, nombres.to_dict(), scorer=parecido_nombres,
                                   limit=5, score_cutoff=umbral)
             for _, puntaje, idx in res:
                 filas.append(_fila(df.loc[idx], fuente, col_nom, col_id, col_estado, col_rad,
-                                   "Nombre parecido", round(puntaje)))
+                                   "Mismo nombre" if puntaje >= 100 else "Nombre parecido", round(puntaje)))
 
     revisar(solicitudes, "Solicitudes", "nombre_organizacion", "identificacion",
             "tipo_identificacion", "estado", "radicado")
@@ -213,3 +267,17 @@ def _fila(r, fuente, col_nom, col_id, col_estado, col_rad, tipo, puntaje):
         "estado": r.get(col_estado, "") if col_estado else "Registrado",
         "radicado": r.get(col_rad, "") if col_rad else "", "coincidencia": tipo, "puntaje": puntaje,
     }
+
+
+def correo_valido(email: str) -> bool:
+    return bool(EMAIL_RE.match(limpiar_texto(email)))
+
+
+def correo_en_uso(email: str, solicitudes: pd.DataFrame, excluir_radicado: str = "") -> dict | None:
+    """Otro actor (no anulado) que ya tiene este correo, o None."""
+    e = limpiar_texto(email).lower()
+    if not e or solicitudes.empty or "email" not in solicitudes:
+        return None
+    otros = solicitudes[(solicitudes["email"].astype(str).str.strip().str.lower() == e)
+                        & (solicitudes["estado"] != E_ANULADA) & (solicitudes["radicado"] != excluir_radicado)]
+    return otros.iloc[0].to_dict() if not otros.empty else None

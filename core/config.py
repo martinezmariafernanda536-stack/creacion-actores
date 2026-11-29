@@ -14,6 +14,8 @@ TAB_USUARIOS = "Usuarios"
 TAB_NOTIFICACIONES = "Notificaciones"
 TAB_ACTORES_CICLOPE = "Actores_CICLOPE"  # opcional: base de actores ya existentes
 TAB_BORRADORES = "Borradores"  # lo que cada persona deja a medio llenar en Nueva solicitud
+TAB_BITACORA = "Bitacora"  # registro de seguridad para auditoría (solo se agregan filas)
+VERSION_SISTEMA = "v23 (2026-11)"
 
 COLS_SOLICITUDES = [
     "radicado", "lote", "fecha_solicitud", "solicitante", "usuario_solicitante",
@@ -31,6 +33,8 @@ COLS_SOLICITUDES = [
     "responsable_ciclope", "codigo_ciclope", "fecha_creado_ciclope",
     # Asignación de identificación por el GIT de TI (solo actores Designado)
     "responsable_ti", "fecha_id_ti",
+    # Devoluciones
+    "causal_devolucion",
     # Control
     "observaciones_revision", "fecha_actualizacion", "origen",
     # Correcciones posteriores al envío
@@ -44,6 +48,7 @@ COLS_NOTIFICACIONES = ["id", "fecha", "usuario_destino", "nombre_destino", "tipo
                        "radicado", "lote", "nombre_organizacion", "mensaje", "leido", "fecha_lectura"]
 COLS_ACTORES_CICLOPE = ["nombre", "identificacion"]
 COLS_BORRADORES = ["usuario", "fecha", "datos"]
+COLS_BITACORA = ["fecha", "usuario", "evento", "detalle", "resultado", "servidor"]
 
 TABS = {
     TAB_SOLICITUDES: COLS_SOLICITUDES,
@@ -52,6 +57,7 @@ TABS = {
     TAB_NOTIFICACIONES: COLS_NOTIFICACIONES,
     TAB_ACTORES_CICLOPE: COLS_ACTORES_CICLOPE,
     TAB_BORRADORES: COLS_BORRADORES,
+    TAB_BITACORA: COLS_BITACORA,
 }
 
 # ---------------------------------------------------------------------------
@@ -75,6 +81,7 @@ ROLES_ETIQUETA = {
 # Estados del flujo
 # ---------------------------------------------------------------------------
 E_SOLICITADA = "Solicitud realizada"
+E_PEND_DESIG = "Pendiente designación APC"  # Designado sin número: Cíclope lo envía a TI
 E_REVISION = "En revisión"
 E_ITOP = "Itop en trámite"
 E_DEVUELTA = "Devuelta para corrección"
@@ -82,13 +89,14 @@ E_PEND_CICLOPE = "Pendiente en Cíclope"
 E_CREADO = "Creado"
 E_ANULADA = "Anulada"
 
-ESTADOS = [E_SOLICITADA, E_REVISION, E_ITOP, E_DEVUELTA, E_PEND_CICLOPE, E_CREADO, E_ANULADA]
+ESTADOS = [E_SOLICITADA, E_PEND_DESIG, E_REVISION, E_ITOP, E_DEVUELTA, E_PEND_CICLOPE, E_CREADO, E_ANULADA]
 COLA_HERMES = [E_SOLICITADA, E_REVISION, E_ITOP]
-COLA_CICLOPE = [E_PEND_CICLOPE]
+COLA_CICLOPE = [E_PEND_CICLOPE, E_PEND_DESIG]
 ESTADOS_ABIERTOS = COLA_HERMES + COLA_CICLOPE + [E_DEVUELTA]
 
 COLOR_ESTADO = {
     E_SOLICITADA: "#8a6d00",
+    E_PEND_DESIG: "#9a4b12",
     E_REVISION: "#1f5fa8",
     E_ITOP: "#7a3fa0",
     E_DEVUELTA: "#b3261e",
@@ -100,6 +108,7 @@ COLOR_ESTADO = {
 # Colores pastel por estado: (fondo, texto). Se usan en filas de tablas y etiquetas.
 PASTEL_ESTADO = {
     E_SOLICITADA: ("#FFF4CC", "#7A5B00"),     # amarillo suave
+    E_PEND_DESIG: ("#FFE6D5", "#8A4210"),     # durazno
     E_REVISION: ("#DDEBFF", "#1F4E8C"),       # azul cielo
     E_ITOP: ("#EEE4FA", "#5B3A8A"),           # lila
     E_DEVUELTA: ("#FDE3E1", "#9B2C2C"),       # rosa
@@ -134,5 +143,15 @@ NO_APLICA = "No aplica"
 
 # Regla institucional: Holanda y Reino Unido se reportan dentro de Unión Europea
 CONTINENTE_FORZADO = {"HOLANDA": "Unión Europea", "REINO UNIDO": "Unión Europea"}
+
+# Causales de devolución (además, siempre se puede escribir el detalle)
+CAUSAL_OTRA = "Otro motivo"
+CAUSALES_DEVOLUCION = [
+    "El correo ya está asociado a otro actor",
+    "El actor ya existe en el sistema de Hermes",
+    "El actor ya existe en el sistema de Cíclope",
+    "El actor no está creado en Hermes",
+    CAUSAL_OTRA,
+]
 
 DIAS_ALERTA = 5  # días sin movimiento para marcar una solicitud como atrasada

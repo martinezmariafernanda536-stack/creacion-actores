@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .config import (
-    APP_AMBOS, APP_CICLOPE, APP_HERMES, E_ANULADA, E_CREADO, E_DEVUELTA, E_ITOP,
+    APP_AMBOS, APP_CICLOPE, APP_HERMES, E_ANULADA, E_CREADO, E_DEVUELTA, E_ITOP, E_PEND_DESIG,
     E_PEND_CICLOPE, E_REVISION, E_SOLICITADA, TAB_HISTORIAL, TAB_NOTIFICACIONES, TI_DESIGNADO,
     TAB_SOLICITUDES,
 )
@@ -28,28 +28,41 @@ def nuevo_lote() -> str:
     return f"L{datetime.now(TZ).strftime('%y%m%d-%H%M')}-{_secrets.token_hex(2).upper()}"
 
 
-def estado_inicial(aplicativo: str) -> str:
+def espera_designacion(a: dict) -> bool:
+    """Actor «Designado APC Colombia - GIT de TI» que aún no tiene número de identificación."""
+    return a.get("tipo_identificacion") == TI_DESIGNADO and not str(a.get("identificacion") or "").strip()
+
+
+def estado_inicial(aplicativo: str, actor: dict | None = None) -> str:
+    if actor and espera_designacion(actor):
+        return E_PEND_DESIG  # primero Cíclope lo envía a TI para que asigne el número
     return E_PEND_CICLOPE if aplicativo == APP_CICLOPE else E_SOLICITADA
 
 
-def pasos_ruta(aplicativo: str) -> list[str]:
+def pasos_ruta(aplicativo: str, designado: bool = False) -> list[str]:
     """Pasos que ve el solicitante en la línea de tiempo."""
+    inicio = ["Solicitud enviada"] + (["Designación APC"] if designado else [])
     if aplicativo == APP_CICLOPE:
-        return ["Solicitud enviada", "Creado en Cíclope"]
+        return inicio + ["Creado en Cíclope"]
     if aplicativo == APP_HERMES:
-        return ["Solicitud enviada", "Revisión Hermes", "Creado en Hermes"]
-    return ["Solicitud enviada", "Revisión Hermes", "Creado en Hermes", "Creado en Cíclope"]
+        return inicio + ["Revisión Hermes", "Creado en Hermes"]
+    return inicio + ["Revisión Hermes", "Creado en Hermes", "Creado en Cíclope"]
 
 
 def paso_actual(row: dict) -> int:
     """Índice del último paso completado en la línea de tiempo."""
     est, app = row.get("estado"), row.get("aplicativo")
+    d = 1 if row.get("tipo_identificacion") == TI_DESIGNADO else 0  # la ruta Designado tiene un paso más
     if est == E_CREADO:
-        return len(pasos_ruta(app)) - 1
+        return len(pasos_ruta(app, bool(d))) - 1
+    if est in (E_PEND_DESIG, E_ITOP):
+        return 0
     if est == E_PEND_CICLOPE:
-        return 2 if app == APP_AMBOS else 0
-    if est in (E_REVISION, E_ITOP):
-        return 1
+        return (2 + d) if app == APP_AMBOS else d
+    if est == E_REVISION:
+        return 1 + d
+    if est == E_SOLICITADA:
+        return d  # un Designado que ya pasó por TI tiene la designación completa
     return 0
 
 
@@ -60,7 +73,7 @@ def crear_solicitudes(store, actores: list[dict], usuario: dict) -> str:
     filas, hist = [], []
     for i, a in enumerate(actores, start=1):
         rad = f"{lote}-{i:02d}"
-        est = estado_inicial(a["aplicativo"])
+        est = estado_inicial(a["aplicativo"], a)
         fila = {**a, "radicado": rad, "lote": lote, "fecha_solicitud": ts,
                 "solicitante": usuario["nombre"], "usuario_solicitante": usuario["usuario"],
                 "estado": est, "fecha_actualizacion": ts, "origen": "Formulario"}
@@ -85,9 +98,9 @@ def aplicar_accion(store, filas: list[dict], accion: str, usuario: dict,
             nuevo = E_REVISION
             upd["responsable_hermes"] = usuario["nombre"]
         elif accion == "itop":
+            # Cíclope envía un actor Designado a TI con el código (número de Itop)
             nuevo = E_ITOP
             upd["numero_itop"] = datos.get("numero_itop", "")
-            upd["responsable_hermes"] = row.get("responsable_hermes") or usuario["nombre"]
         elif accion == "creado_hermes":
             nuevo = E_PEND_CICLOPE if row["aplicativo"] == APP_AMBOS else E_CREADO
             upd.update({"codigo_hermes": datos.get("codigo_hermes", ""), "fecha_creado_hermes": ts,
@@ -99,8 +112,8 @@ def aplicar_accion(store, filas: list[dict], accion: str, usuario: dict,
             upd.update({"codigo_ciclope": datos.get("codigo_ciclope", ""), "fecha_creado_ciclope": ts,
                         "responsable_ciclope": usuario["nombre"]})
         elif accion == "asignar_id":
-            # GIT de TI asigna el número a un actor Designado y la solicitud vuelve a Hermes para crearlo
-            nuevo = E_REVISION
+            # GIT de TI asigna el número a un actor Designado: pasa a Hermes (o a Cíclope si solo se crea allá)
+            nuevo = E_PEND_CICLOPE if row.get("aplicativo") == APP_CICLOPE else E_SOLICITADA
             upd.update({"identificacion": datos.get("identificacion", ""), "responsable_ti": usuario["nombre"],
                         "fecha_id_ti": ts})
             for dest, nombre_dest in datos.get("avisar_a", []):
@@ -109,10 +122,13 @@ def aplicar_accion(store, filas: list[dict], accion: str, usuario: dict,
                                "radicado": row["radicado"], "lote": row.get("lote", ""),
                                "nombre_organizacion": row.get("nombre_organizacion", ""),
                                "mensaje": f"TI asignó la identificación {datos.get('identificacion', '')}. "
-                                          "Ya se puede crear en Hermes.", "leido": "NO", "fecha_lectura": ""})
+                                          + ("Ya se puede crear en Cíclope." if nuevo == E_PEND_CICLOPE
+                                             else "Ya se puede crear en Hermes."),
+                               "leido": "NO", "fecha_lectura": ""})
         elif accion == "devolver":
             nuevo = E_DEVUELTA
             upd["observaciones_revision"] = observacion
+            upd["causal_devolucion"] = datos.get("causal", "")
         elif accion == "anular":
             nuevo = E_ANULADA
             upd["observaciones_revision"] = observacion
@@ -148,6 +164,8 @@ def reenviar_corregida(store, row: dict, nuevos_datos: dict, usuario: dict, come
     aplicativo = nuevos_datos.get("aplicativo") or row.get("aplicativo")
     ya_en_hermes = bool(row.get("fecha_creado_hermes")) or aplicativo == APP_CICLOPE
     nuevo = E_PEND_CICLOPE if ya_en_hermes else E_SOLICITADA
+    if espera_designacion({**row, **nuevos_datos}):
+        nuevo = E_PEND_DESIG
     upd = {**nuevos_datos, "estado": nuevo, "fecha_actualizacion": ahora()}
     if comentario:
         upd["observaciones_solicitante"] = comentario
@@ -185,7 +203,7 @@ def _aviso(row, nuevo, obs):
 
 
 def _resumen_datos(d: dict) -> str:
-    return "; ".join(f"{k}: {v}" for k, v in d.items() if v and k not in ("avisar_a", "avisar_ti"))
+    return "; ".join(f"{k}: {v}" for k, v in d.items() if v and k not in ("avisar_a", "avisar_ti", "causal"))
 
 
 def dias_sin_movimiento(df: pd.DataFrame) -> pd.Series:

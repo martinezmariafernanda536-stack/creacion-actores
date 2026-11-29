@@ -21,6 +21,26 @@ MAPEO = [
 ]
 FILA_INICIO = 8
 
+# Protección contra "inyección de fórmulas" (ISO/IEC 27001, control 8.28):
+# un texto que empieza por = + - @ podría ejecutarse como fórmula al abrir el archivo.
+_PELIGROSOS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def es_formula(val) -> bool:
+    return isinstance(val, str) and val.startswith(_PELIGROSOS)
+
+
+def _poner(c, val):
+    """Escribe el valor en la celda; si parece fórmula, lo guarda como texto plano."""
+    c.value = val
+    if es_formula(val):
+        c.data_type = "s"
+
+
+def df_seguro(df: pd.DataFrame) -> pd.DataFrame:
+    """Copia para CSV: antepone ' a los textos que parecen fórmula (recomendación OWASP)."""
+    return df.map(lambda v: "'" + v if es_formula(v) else v)
+
 
 def generar_excel(df: pd.DataFrame) -> bytes:
     wb = openpyxl.load_workbook(PLANTILLA_BASE)
@@ -40,7 +60,7 @@ def generar_excel(df: pd.DataFrame) -> bytes:
                     pass
             if campo in ("identificacion", "telefono_fijo", "telefono_movil"):
                 c.number_format = "@"  # texto: conserva ceros y dígitos completos
-            c.value = val if val != "" else None
+            _poner(c, val if val != "" else None)
             c.font = copy(estilo.font) if estilo.has_style else Font(name="Calibri", size=10)
             c.border = borde
             c.alignment = Alignment(vertical="center", wrap_text=campo in ("nombre_organizacion", "direccion"))
@@ -52,8 +72,9 @@ def generar_excel(df: pd.DataFrame) -> bytes:
     ctrl.append(campos)
     for c in ctrl[1]:
         c.font = Font(bold=True)
-    for _, r in df.iterrows():
-        ctrl.append([str(r.get(k, "")) for k in campos])
+    for i, (_, r) in enumerate(df.iterrows(), start=2):
+        for j, k in enumerate(campos, start=1):
+            _poner(ctrl.cell(i, j), str(r.get(k, "")))
     for col in "ABCDEFGHI":
         ctrl.column_dimensions[col].width = 22
 

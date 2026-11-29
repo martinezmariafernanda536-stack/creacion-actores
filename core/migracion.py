@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from .auth import usuario_desde_correo
-from .config import TAB_NOTIFICACIONES, TAB_SOLICITUDES, TAB_USUARIOS
+from .config import (
+    E_PEND_DESIG, E_REVISION, E_SOLICITADA, TAB_HISTORIAL, TAB_NOTIFICACIONES, TAB_SOLICITUDES, TAB_USUARIOS,
+    TI_DESIGNADO,
+)
 
 
 def migrar_sin_correos(store) -> None:
@@ -33,3 +36,21 @@ def migrar_sin_correos(store) -> None:
         if not pend.empty:
             store.update_many(TAB_USUARIOS, "correo", {
                 r["correo"]: {"usuario": usuario_desde_correo(r["correo"])} for _, r in pend.iterrows()})
+
+
+def migrar_designados(store) -> int:
+    """Cambio de flujo: los Designado sin número que estaban en la cola de Hermes pasan a «Pendiente designación
+    APC», en la Bandeja de Cíclope, que es quien ahora los envía a TI. Es seguro repetirla."""
+    from .flujo import _hist  # import local para no crear dependencia circular
+    sol = store.read(TAB_SOLICITUDES)
+    if sol.empty:
+        return 0
+    pend = sol[(sol["tipo_identificacion"] == TI_DESIGNADO) & (sol["identificacion"].fillna("").str.strip() == "")
+               & (sol["estado"].isin([E_SOLICITADA, E_REVISION]))]
+    if pend.empty:
+        return 0
+    store.update_many(TAB_SOLICITUDES, "radicado", {r["radicado"]: {"estado": E_PEND_DESIG} for _, r in pend.iterrows()})
+    store.append(TAB_HISTORIAL, [_hist(r["radicado"], r.get("lote", ""), "Sistema", "Pasa a designación APC (Cíclope)",
+                                       r["estado"], E_PEND_DESIG, "Cambio de flujo: Cíclope envía los Designado a TI")
+                                 for _, r in pend.iterrows()])
+    return len(pend)

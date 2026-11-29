@@ -23,6 +23,7 @@ MAPA_ESTADO = {
     "creado": E_CREADO, "en revision": E_REVISION, "pendiente en ciclope": E_PEND_CICLOPE,
     "pendiente en hermes": E_SOLICITADA, "pendiente en ambos sistemas": E_SOLICITADA,
     "solicitud realizada": E_SOLICITADA, "itop en tramite": "Itop en trámite",
+    "pendiente designacion apc": "Pendiente designación APC",
 }
 
 
