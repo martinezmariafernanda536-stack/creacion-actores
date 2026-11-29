@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import html
+import io
+import zipfile
 import json
 import re
 import secrets as _secrets_mod
@@ -26,13 +28,14 @@ from core.auth import (  # noqa: E402
     MIN_LARGO, autenticar, borrar_correos_pendientes, cambiar_clave, datos_sesion, error_usuario, errores_clave,
     huella_de, normalizar_usuario, nuevo_usuario, recuperar_admin, restablecer_clave, usuarios_con_correo, verificar_clave,
 )
-from core.migracion import migrar_sin_correos  # noqa: E402
-from core.config import (  # noqa: E402
+from core.migracion import migrar_designados, migrar_sin_correos  # noqa: E402
+from core.config import (
+    CAUSAL_OTRA, CAUSALES_DEVOLUCION, E_PEND_DESIG,  # noqa: E402
     APP_AMBOS, APP_CICLOPE, APP_HERMES, COLA_CICLOPE, COLA_HERMES, PASTEL_ESTADO, DIAS_ALERTA,
-    E_ANULADA, E_CREADO, E_DEVUELTA, E_ITOP, E_PEND_CICLOPE, E_REVISION, E_SOLICITADA, ESTADOS,
+    E_ANULADA, E_CREADO, E_DEVUELTA, E_ITOP, E_PEND_CICLOPE, E_SOLICITADA, ESTADOS,
     ESTADOS_ABIERTOS, NO_APLICA, PAIS_COLOMBIA, ROL_ADMIN, ROL_CICLOPE, ROL_HERMES, ROL_TI, ROLES,
     ROL_SOLICITANTE, ROLES_ETIQUETA, TAB_ACTORES_CICLOPE, TAB_BORRADORES, TAB_HISTORIAL, TAB_NOTIFICACIONES, TAB_SOLICITUDES,
-    TAB_USUARIOS, TI_DESIGNADO,
+    TAB_BITACORA, TAB_USUARIOS, TABS, TI_DESIGNADO, VERSION_SISTEMA,
     TI_NIT, TIPOS_ENTIDAD, TIPOS_IDENTIFICACION, TIPOS_ORGANIZACION, TO_COLOMBIANA,
     TO_EXT_DOMICILIADA,
 )
@@ -41,7 +44,8 @@ from core.correcciones import (  # noqa: E402
     C_PEND_CICLOPE, C_PEND_HERMES, CAMPOS, aplicar_correccion, leer_diff, rechazar_correccion,
     solicitar_correccion, usuarios_rol,
 )
-from core.exportar import generar_excel  # noqa: E402
+from core.exportar import df_seguro, generar_excel  # noqa: E402
+from core import bitacora as bit  # noqa: E402
 from core.historico import leer_historico  # noqa: E402
 from core.flujo import (  # noqa: E402
     aplicar_accion, crear_solicitudes, dias_sin_movimiento, paso_actual, pasos_ruta,
@@ -51,7 +55,7 @@ from core.storage import crear_store, diagnosticar_conexion  # noqa: E402
 from core import sesion as ses  # noqa: E402
 from core.validaciones import (
     caracteres_no_validos, fuente_interna,  # noqa: E402
-    buscar_duplicados, digito_verificacion, validar_nit, limpiar_texto, normalizar_identificacion,
+    buscar_duplicados, correo_en_uso, correo_valido, texto_libre, validar_nit, limpiar_texto, normalizar_identificacion,
     regla_tipo_identificacion, solo_digitos, validar_actor,
 )
 from core.config import PLANTILLA_BASE  # noqa: E402
@@ -135,7 +139,8 @@ EXPLICACION_ID = {
             "especiales."),
     "Designado APC Colombia - GIT de TI": (
             "**Designado APC Colombia – GIT de TI:** úsalo cuando la organización no tiene un número que se pueda "
-            "registrar. El número lo asigna el GIT de TI mediante Itop y quien crea en Hermes lo registra. "
+            "registrar. Cíclope lo envía al GIT de TI con el código de Itop, TI asigna el número y luego se crea "
+            "en Hermes (y en Cíclope, si aplica). "
             "Deja vacío el campo de identificación."),
 }
 AYUDA_CLAVE = (f"Mínimo {MIN_LARGO} caracteres, con al menos una mayúscula, una minúscula, un número y "
@@ -147,6 +152,7 @@ def obtener_store():
     store = crear_store(SECRETS)
     store.ensure_tabs()  # crea las pestañas y columnas que falten
     migrar_sin_correos(store)  # borra correos que hayan quedado de versiones anteriores
+    migrar_designados(store)  # Designado sin número: ahora los envía Cíclope a TI
     return store
 
 
@@ -330,7 +336,7 @@ def badge(estado: str) -> str:
 
 
 def linea_tiempo(row: dict) -> str:
-    pasos = pasos_ruta(row.get("aplicativo") or APP_AMBOS)
+    pasos = pasos_ruta(row.get("aplicativo") or APP_AMBOS, row.get("tipo_identificacion") == TI_DESIGNADO)
     est = row.get("estado")
     if est in (E_ANULADA,):
         return f"<div class='tl'>{badge(est)}</div>"
@@ -415,6 +421,9 @@ def mostrar_duplicados(nombre, tipo_id, ident, excluir=""):
     exactos = dup[dup["coincidencia"] == "Misma identificación"]
     if not exactos.empty:
         st.error("Ya existe un actor con esta misma identificación.")
+    elif (dup["coincidencia"] == "Mismo nombre").any():
+        st.warning("Ya hay una organización con el mismo nombre (aunque cambien tildes, mayúsculas, puntos o "
+                   "terminaciones como S.A.S. o Ltda.). Revisa que no sea la misma antes de continuar.")
     else:
         st.warning("Hay organizaciones con nombre parecido. Revisa que no sea la misma.")
     tabla(dup)
@@ -441,14 +450,23 @@ def pantalla_login():
             # Se lee la hoja sin caché para que el bloqueo por intentos sea exacto
             u, mensaje = autenticar(store, store.read(TAB_USUARIOS), usuario_in, clave, SAL)
             if u:
+                bit.registrar(store, u["usuario"], bit.INGRESO)
                 st.session_state.usuario = u
                 st.session_state.ultima_actividad = time.time()
                 st.session_state.pop("sin_reanudar", None)
                 st.session_state.ficha_ts = 0  # la ficha del navegador se guarda en la siguiente carga
                 refrescar()
                 st.rerun()
+            quien = normalizar_usuario(usuario_in)
+            if "bloqueado" in mensaje:
+                bit.registrar(store, quien, bit.BLOQUEO, mensaje.split(".")[0], "Rechazado")
+            else:
+                bit.registrar(store, quien, bit.INGRESO_FALLIDO, "Usuario o contraseña no válidos", "Rechazado")
             st.error(mensaje)
         st.caption("Si no tienes usuario o olvidaste tu contraseña, pídelo al administrador del sistema.")
+        st.caption(":material/shield: Sistema de uso exclusivo para personal autorizado de APC-Colombia. Los ingresos "
+                   "y las acciones quedan registrados para control y auditoría. Los datos se tratan según la política "
+                   "de tratamiento de datos personales de la entidad (Ley 1581 de 2012).")
         if recuperacion_activa():
           with st.expander("Recuperación de administrador"):
             st.caption("Solo tú ves esta opción porque entraste con el enlace privado. Necesitas la frase secreta del "
@@ -464,6 +482,8 @@ def pantalla_login():
                         st.error("Superaste los 3 intentos. Recarga la página para intentar de nuevo.")
                     elif not _secrets_mod.compare_digest(r_frase.strip(), SAL.strip()):
                         st.session_state.intentos_recuperar = intentos_r + 1
+                        bit.registrar(store, normalizar_usuario(r_usuario), bit.RECUPERACION_ADMIN,
+                                      "Frase secreta incorrecta", "Rechazado")
                         st.error("La frase secreta no es correcta.")
                     else:
                         err = errores_clave(r1, r_usuario)
@@ -476,6 +496,8 @@ def pantalla_login():
                         if err:
                             st.error("\n".join(f"- {x}" for x in err))
                         else:
+                            bit.registrar(store, normalizar_usuario(r_usuario), bit.RECUPERACION_ADMIN,
+                                          "Contraseña de administrador cambiada con la frase secreta")
                             refrescar()
                             st.success("Contraseña cambiada. Ya puedes ingresar con tu usuario y la nueva contraseña.")
 
@@ -530,6 +552,8 @@ def pantalla_configuracion_inicial():
                     n = len(filas)
                 nuevo_usuario(store, normalizar_usuario(usuario_in), limpiar_texto(nombre),
                               [ROL_ADMIN, ROL_HERMES, ROL_CICLOPE], SAL, clave=pin1)
+                bit.registrar(store, normalizar_usuario(usuario_in), bit.CONFIG_INICIAL,
+                              f"Administrador creado; {n} actores históricos cargados")
             refrescar()
             st.success("Listo. Se creó tu usuario" + (f" y se cargaron {n} actores históricos" if n else "")
                        + ". Ya puedes ingresar con tu usuario y tu contraseña.")
@@ -537,7 +561,8 @@ def pantalla_configuracion_inicial():
 
 
 # Direcciones de todas las secciones del sistema (lo que va después de la barra en la dirección web)
-RUTAS = ["nueva", "mis-solicitudes", "avisos", "hermes", "ciclope", "ti", "consulta", "usuarios", "carga-masiva"]
+RUTAS = ["nueva", "mis-solicitudes", "avisos", "hermes", "ciclope", "ti", "consulta", "usuarios", "carga-masiva",
+         "auditoria"]
 
 
 def pantalla_sola(funcion):
@@ -581,8 +606,16 @@ def renovar_ficha(forzar: bool = False):
     components.html(ses.script_guardar(ss.ficha), height=0)
 
 
+def registrar_descarga(detalle: str):
+    """Deja en la bitácora quién descargó datos y cuántas filas (control 8.15 / 5.12)."""
+    bit.registrar(store, (st.session_state.get("usuario") or {}).get("usuario", ""), bit.DESCARGA, detalle)
+
+
 def cerrar_sesion(por_inactividad: bool = False):
     """Cierra la sesión y la ficha del navegador, para que no se reanude sola."""
+    quien = (st.session_state.get("usuario") or {}).get("usuario", "")
+    bit.registrar(store, quien, bit.CIERRE_INACTIVIDAD if por_inactividad else bit.CIERRE,
+                  f"Después de {MINUTOS_INACTIVIDAD} minutos sin uso" if por_inactividad else "")
     revocadas = fichas_revocadas()
     for f in (st.session_state.get("ficha"), ficha_navegador()):
         if f:
@@ -614,6 +647,7 @@ if "usuario" not in st.session_state and not st.session_state.get("sin_reanudar"
             st.session_state.ficha = _ficha
             st.session_state.ficha_ts = time.time() - ses.edad_ficha(_ficha)
             st.session_state.reanudada = True
+            bit.registrar(store, _datos["usuario"], bit.SESION_REANUDADA, "Recarga de página o reconexión")
 
 if "usuario" not in st.session_state:
     if st.session_state.pop("borrar_ficha", False):
@@ -650,6 +684,8 @@ def pantalla_cambio_obligatorio():
                     st.error("\n".join(f"- {e}" for e in err))
                 else:
                     cambiar_clave(store, st.session_state.usuario["usuario"], c1, SAL)
+                    bit.registrar(store, st.session_state.usuario["usuario"], bit.CAMBIO_CLAVE,
+                                  "Cambio obligatorio (contraseña temporal)")
                     st.session_state.usuario["debe_cambiar"] = False
                     st.session_state.ficha_ts = 0  # la ficha anterior deja de servir: se crea una nueva
                     refrescar()
@@ -832,8 +868,8 @@ def formulario_solicitud():
     if tipo_id == TI_NIT and limpiar_texto(ident):
         d = solo_digitos(ident)
         if len(d) == 9:
-            st.warning(f"Falta el dígito de verificación. Para {d} es **{digito_verificacion(d)}**: "
-                       f"escribe {d}{digito_verificacion(d)}.")
+            st.warning("Falta el dígito de verificación: el NIT debe tener 10 dígitos. Búscalo en el RUT o en "
+                       "el RUES de la Cámara de Comercio.")
         elif validar_nit(d):
             st.error(f"{validar_nit(d)} Ahora tiene {len(d)} dígito(s).")
         else:
@@ -903,9 +939,20 @@ def formulario_solicitud():
     direccion = st.text_input("Dirección *", key=k("dir"))
     c1, c2, c3 = st.columns([2, 1, 1])
     email = c1.text_input("Correo electrónico de la organización *", key=k("email"),
-                          help="Preferiblemente institucional genérico (info@, contacto@…).")
+                          placeholder="Ej.: info@organizacion.org",
+                          help="Un solo correo. Preferiblemente institucional genérico (info@, contacto@…).")
     fijo = c2.text_input("Teléfono fijo (solo números) *", key=k("fijo"))
     movil = c3.text_input("Teléfono móvil (solo números) *", key=k("movil"))
+    correo_otro = None
+    if limpiar_texto(email):
+        if not correo_valido(email):
+            st.warning("Escribe solo un correo electrónico válido, por ejemplo info@organizacion.org: sin nombres, "
+                       "teléfonos, espacios ni varios correos juntos.")
+        else:
+            correo_otro = correo_en_uso(email, leer(TAB_SOLICITUDES))
+            if correo_otro:
+                st.error(f"Este correo ya está asociado a otro actor: **{correo_otro['nombre_organizacion']}** "
+                         f"(radicado {correo_otro['radicado']}). Usa otro correo de la organización.")
     for nombre_tel, valor_tel in (("fijo", fijo), ("móvil", movil)):
         if caracteres_no_validos(valor_tel, solo_numeros=True):
             st.warning(f"El teléfono {nombre_tel} solo admite números: quita espacios, guiones, paréntesis, "
@@ -923,15 +970,19 @@ def formulario_solicitud():
                  "de la organización o el RUES.")
 
     actor = {
-        "nombre_organizacion": limpiar_texto(nombre).upper(), "tipo_identificacion": tipo_id,
+        # Lo que se escribe a mano se guarda limpio y sin tildes; lo que sale de una lista (tipos, continente,
+        # país, departamento y municipio de Colombia) se guarda tal cual está en la lista.
+        "nombre_organizacion": texto_libre(nombre).upper(), "tipo_identificacion": tipo_id,
         "identificacion": normalizar_identificacion(tipo_id, ident),
-        "existe_en_hermes": existe or "", "referencia_hermes_existente": limpiar_texto(referencia),
+        "existe_en_hermes": existe or "", "referencia_hermes_existente": texto_libre(referencia),
         "aplicativo": aplicativo or "", "tipo_organizacion": tipo_org or "", "tipo_entidad": tipo_ent or "",
-        "continente": continente or "", "pais": pais or "", "departamento": limpiar_texto(depto),
-        "municipio": limpiar_texto(muni), "direccion": limpiar_texto(direccion),
+        "continente": continente or "", "pais": pais or "",
+        "departamento": limpiar_texto(depto) if pais == PAIS_COLOMBIA else texto_libre(depto),
+        "municipio": limpiar_texto(muni) if pais == PAIS_COLOMBIA else texto_libre(muni),
+        "direccion": texto_libre(direccion),
         "email": limpiar_texto(email).lower(), "telefono_fijo": solo_digitos(fijo),
         "telefono_movil": solo_digitos(movil), "fuente_dato": limpiar_texto(fuente),
-        "observaciones_solicitante": limpiar_texto(obs),
+        "observaciones_solicitante": texto_libre(obs),
     }
 
     def errores_actor() -> list[str]:
@@ -944,6 +995,10 @@ def formulario_solicitud():
             errores.append("Responde si el actor ya está creado en Cíclope.")
         if fuente_interna(actor["fuente_dato"]):
             errores.append("La fuente del dato debe ser pública: no se permiten archivos ni enlaces internos.")
+        if correo_otro:
+            errores.append(f"El correo ya está asociado a otro actor ({correo_otro['nombre_organizacion']}).")
+        if actor["email"] and any(a["email"] == actor["email"] for a in ss.carrito):
+            errores.append("Este correo ya está en otro actor de la lista que vas a enviar.")
         if not dup.empty and (dup["coincidencia"] == "Misma identificación").any():
             errores.append("Ya existe un actor con esta identificación: no se puede solicitar de nuevo.")
         if actor["identificacion"] and any(a["identificacion"] == actor["identificacion"] for a in ss.carrito):
@@ -1089,10 +1144,12 @@ def campos_editables(r: dict) -> dict:
     muni = c2.text_input("Municipio / ciudad", r["municipio"])
     fijo = c3.text_input("Teléfono fijo", r["telefono_fijo"])
     movil = c4.text_input("Teléfono móvil", r["telefono_movil"])
-    return {"nombre_organizacion": limpiar_texto(nombre).upper(),
+    colombia = r.get("pais") == PAIS_COLOMBIA
+    return {"nombre_organizacion": texto_libre(nombre).upper(),
             "identificacion": normalizar_identificacion(r["tipo_identificacion"], ident) or r["identificacion"],
-            "tipo_entidad": tipo_ent, "direccion": limpiar_texto(direccion), "email": limpiar_texto(email).lower(),
-            "departamento": limpiar_texto(depto), "municipio": limpiar_texto(muni),
+            "tipo_entidad": tipo_ent, "direccion": texto_libre(direccion), "email": limpiar_texto(email).lower(),
+            "departamento": limpiar_texto(depto) if colombia else texto_libre(depto),
+            "municipio": limpiar_texto(muni) if colombia else texto_libre(muni),
             "telefono_fijo": solo_digitos(fijo), "telefono_movil": solo_digitos(movil)}
 
 
@@ -1104,6 +1161,10 @@ def errores_correccion(r: dict, nuevos: dict) -> list[str]:
                               leer(TAB_ACTORES_CICLOPE), excluir_radicado=r["radicado"])
         if not d.empty:
             errores.append("La nueva identificación ya pertenece a otro actor registrado.")
+    if nuevos["email"] and nuevos["email"] != str(r.get("email", "")).lower():
+        otro = correo_en_uso(nuevos["email"], leer(TAB_SOLICITUDES), excluir_radicado=r["radicado"])
+        if otro:
+            errores.append(f"El correo ya está asociado a otro actor ({otro['nombre_organizacion']}).")
     return errores
 
 
@@ -1226,6 +1287,9 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
     cols[-1].metric(f"Más de {DIAS_ALERTA} días", int((cola["dias"] > DIAS_ALERTA).sum()))
 
     f_estado = filtro_estados(cola, estados_cola, f"pills_{rol}")
+    n_desig = int((cola["tipo_identificacion"] == TI_DESIGNADO).sum())
+    solo_desig = (not es_hermes and n_desig > 0 and
+                  st.toggle(f"Ver solo actores Designado APC ({n_desig})", key=f"solo_desig_{rol}"))
     c2, c3 = st.columns([1.4, 2])
     f_sol = c2.multiselect("Solicitante", sorted(cola["solicitante"].unique()), placeholder="Todos")
     texto = c3.text_input("Buscar (nombre, identificación, lote)", placeholder="Escribe para buscar…")
@@ -1234,6 +1298,8 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
         v = v[v["estado"].isin(f_estado)]
     if f_sol:
         v = v[v["solicitante"].isin(f_sol)]
+    if solo_desig:
+        v = v[v["tipo_identificacion"] == TI_DESIGNADO]
     v = filtrar_texto(v, texto).sort_values(["dias", "fecha_solicitud"], ascending=[False, True]).reset_index(drop=True)
     if v.empty:
         st.info("Sin resultados con esos filtros.")
@@ -1250,14 +1316,16 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
 
     c1, c2 = st.columns(2)
     c1.download_button("Descargar cola en Excel (formato plantilla)", generar_excel(v),
-                       file_name=f"cola_{rol}_{datetime.now():%Y%m%d}.xlsx", use_container_width=True)
+                       file_name=f"cola_{rol}_{datetime.now():%Y%m%d}.xlsx", use_container_width=True,
+                       on_click=registrar_descarga, args=(f"Cola de {rol} en Excel ({len(v)} filas)",))
     if sel.empty:
         st.caption(":material/touch_app: Marca la casilla de una fila para gestionarla, o de varias para "
                    "tomarlas en revisión o marcarlas creadas de una vez.")
         return
     c2.download_button(f"Descargar selección en Excel ({len(sel)})", generar_excel(sel),
                        file_name=f"seleccion_{rol}_{datetime.now():%Y%m%d_%H%M}.xlsx",
-                       use_container_width=True, type="primary")
+                       use_container_width=True, type="primary",
+                       on_click=registrar_descarga, args=(f"Selección de {rol} en Excel ({len(sel)} filas)",))
 
     filas = sel.to_dict("records")
     if len(filas) > 1:
@@ -1269,13 +1337,16 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
             if b[1].button("Marcar creadas en Hermes", use_container_width=True):
                 if any(f["tipo_identificacion"] == TI_DESIGNADO and not f["identificacion"] for f in filas):
                     st.error("Hay actores Designado que aún no tienen la identificación asignada por TI: "
-                             "quítalos de la selección o envíalos a TI.")
+                             "quítalos de la selección.")
                 else:
                     ejecutar(filas, "creado_hermes")
         else:
             if b[0].button("Marcar creadas en Cíclope", use_container_width=True):
-                ejecutar(filas, "creado_ciclope")
-        st.caption("Para registrar códigos, devolver o anular, selecciona una sola fila.")
+                if any(f["estado"] == E_PEND_DESIG for f in filas):
+                    st.error("Hay actores que esperan designación APC: primero envíalos a TI, uno por uno.")
+                else:
+                    ejecutar(filas, "creado_ciclope")
+        st.caption("Para registrar códigos o devolver, selecciona una sola fila.")
         return
 
     r = filas[0]
@@ -1293,12 +1364,12 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
 
     st.subheader("Gestionar")
     if es_hermes:
-        t1, t2, t3, t4 = st.tabs(["Registrar creación", "Revisión e Itop", "Devolver", "Anular"])
+        t1, t2, t3 = st.tabs(["Registrar creación", "Revisión", "Devolver"])
         with t1:
             espera_ti = r["tipo_identificacion"] == TI_DESIGNADO and not r["identificacion"]
             if espera_ti:
-                st.info("Este actor es **Designado APC Colombia - GIT de TI**: antes de crearlo, TI debe asignarle "
-                        "el número de identificación. Envíalo a TI en la pestaña **Revisión e Itop**."
+                st.info("Este actor es **Designado APC Colombia - GIT de TI** y aún no tiene número. Cíclope lo "
+                        "envía a TI, TI asigna el número y luego llega aquí para crearlo."
                         + (" Ya está en la Bandeja de TI." if r["estado"] == E_ITOP else ""),
                         icon=":material/hourglass_top:")
             else:
@@ -1313,44 +1384,52 @@ def cola_bandeja(rol: str, df: pd.DataFrame):
         with t2:
             if r["estado"] == E_SOLICITADA and st.button("Tomar en revisión"):
                 ejecutar([r], "tomar")
-            if r["tipo_identificacion"] == TI_DESIGNADO and not r["identificacion"]:
-                with st.form("f_itop"):
-                    st.markdown("**Enviar a TI para que asigne la identificación**")
-                    itop = st.text_input("Número de Itop", r.get("numero_itop", ""))
-                    st.caption("Pasará a **Itop en trámite** y aparecerá en la Bandeja de TI.")
-                    if st.form_submit_button("Enviar a TI"):
-                        ejecutar([r], "itop", datos={"numero_itop": itop.strip()})
-            elif r["tipo_identificacion"] == TI_DESIGNADO:
+            if r["estado"] != E_SOLICITADA:
+                st.caption("Ya está en revisión.")
+            if r["tipo_identificacion"] == TI_DESIGNADO and r["identificacion"]:
                 st.caption(f"TI ya asignó la identificación **{r['identificacion']}**"
                            + (f" ({r.get('responsable_ti')}, {str(r.get('fecha_id_ti'))[:16]})."
                               if r.get("responsable_ti") else "."))
         with t3:
-            form_motivo(r, "devolver", "Devolver al solicitante")
-        with t4:
-            form_motivo(r, "anular", "Anular solicitud (p. ej. duplicada)")
+            form_devolucion(r)
+    elif r["estado"] == E_PEND_DESIG:
+        t1, t2 = st.tabs(["Enviar a TI (designación APC)", "Devolver"])
+        with t1:
+            with st.form("f_itop"):
+                st.markdown("**Este actor es Designado APC Colombia - GIT de TI y no tiene número.** Registra el "
+                            "código para que TI le asigne la identificación.")
+                itop = st.text_input("Código (número de Itop) *", r.get("numero_itop", ""))
+                destino = "Hermes" if r["aplicativo"] != APP_CICLOPE else "Cíclope"
+                st.caption(f"Pasará a la **Bandeja de TI**. Cuando TI asigne el número, irá a **{destino}**"
+                           + (" y, después de crearse allí, volverá a Cíclope." if r["aplicativo"] == APP_AMBOS else "."))
+                if st.form_submit_button("Enviar a TI", type="primary"):
+                    if not limpiar_texto(itop):
+                        st.error("Escribe el código para enviarlo a TI.")
+                    else:
+                        ejecutar([r], "itop", datos={"numero_itop": limpiar_texto(itop)})
+        with t2:
+            form_devolucion(r)
     else:
-        t1, t2, t3 = st.tabs(["Registrar creación", "Devolver", "Anular"])
+        t1, t2 = st.tabs(["Registrar creación", "Devolver"])
         with t1:
             with st.form("f_creado_c"):
                 codigo = st.text_input("Código o ID asignado en Cíclope (opcional)")
                 if st.form_submit_button("Registrar creación en Cíclope", type="primary"):
                     ejecutar([r], "creado_ciclope", datos={"codigo_ciclope": codigo.strip()})
         with t2:
-            form_motivo(r, "devolver", "Devolver al solicitante")
-        with t3:
-            form_motivo(r, "anular", "Anular solicitud")
+            form_devolucion(r)
 
 
 def pagina_bandeja_ti():
     encabezado("Bandeja de TI", "Actores «Designado APC Colombia - GIT de TI» que esperan su número de "
-               "identificación para poder crearse en Hermes.")
+               "identificación. Llegan desde la Bandeja de Cíclope; al asignarles el número pasan a Hermes para crearse.")
     df = leer(TAB_SOLICITUDES)
     designados = df[df["tipo_identificacion"] == TI_DESIGNADO]
     cola = designados[designados["estado"] == E_ITOP].copy()
-    en_hermes = designados[designados["estado"].isin([E_SOLICITADA, E_REVISION]) & (designados["identificacion"] == "")]
+    en_ciclope = designados[designados["estado"] == E_PEND_DESIG]
     m = st.columns(3)
     m[0].metric("Por asignar", len(cola))
-    m[1].metric("En revisión de Hermes (aún no enviados)", len(en_hermes))
+    m[1].metric("En Cíclope, aún sin enviar a TI", len(en_ciclope))
     cola["dias"] = dias_sin_movimiento(cola) if not cola.empty else []
     m[2].metric(f"Más de {DIAS_ALERTA} días", int((cola["dias"] > DIAS_ALERTA).sum()) if not cola.empty else 0)
     t1, t2 = st.tabs([f"Por asignar ({len(cola)})", f"Seguimiento de actores Designado ({len(designados)})"])
@@ -1402,8 +1481,10 @@ def cola_ti(cola: pd.DataFrame, df: pd.DataFrame):
         with st.form("f_asignar_id"):
             nuevo_id = st.text_input("Número de identificación asignado *",
                                      placeholder="Solo letras y números, sin puntos, guiones ni caracteres especiales")
-            st.caption("Se guardará en la base de datos y la solicitud volverá a la Bandeja de Hermes para crearla.")
-            if st.form_submit_button("Guardar identificación y enviar a Hermes", type="primary"):
+            st.caption("Se guardará en la base de datos y la solicitud pasará a "
+                       + ("la **Bandeja de Cíclope** para crearla." if r["aplicativo"] == APP_CICLOPE else
+                          "la **Bandeja de Hermes** para crearla" + (" y después a Cíclope." if r["aplicativo"] == APP_AMBOS else ".")))
+            if st.form_submit_button("Guardar identificación y enviar", type="primary"):
                 valor = re.sub(r"[\s.\-_/]", "", nuevo_id.strip()).upper()
                 otros = df[(df["identificacion"].astype(str).str.upper() == valor) & (df["radicado"] != r["radicado"])]
                 if not valor:
@@ -1415,9 +1496,29 @@ def cola_ti(cola: pd.DataFrame, df: pd.DataFrame):
                              f"(radicado {otros.iloc[0]['radicado']}).")
                 else:
                     ejecutar([r], "asignar_id", datos={
-                        "identificacion": valor, "avisar_a": usuarios_rol(leer(TAB_USUARIOS), ROL_HERMES)})
+                        "identificacion": valor, "avisar_a": usuarios_rol(
+                            leer(TAB_USUARIOS), ROL_CICLOPE if r["aplicativo"] == APP_CICLOPE else ROL_HERMES)})
         with st.expander("Historial"):
             historial_de(r["radicado"])
+
+
+def form_devolucion(r):
+    """Devolución al solicitante: causal de una lista y, si se quiere, el detalle escrito."""
+    with st.form("f_devolver"):
+        causal = st.selectbox("Causal de la devolución *", CAUSALES_DEVOLUCION, index=None,
+                              placeholder="Selecciona la causal…")
+        detalle = st.text_area("Motivo o detalle", height=80,
+                               placeholder="Explica qué debe corregir el solicitante (obligatorio si eliges «Otro motivo»)")
+        if st.form_submit_button("Devolver al solicitante"):
+            detalle = limpiar_texto(detalle)
+            if not causal:
+                st.error("Elige la causal de la devolución.")
+            elif causal == CAUSAL_OTRA and not detalle:
+                st.error("Escribe el motivo: el solicitante lo recibirá.")
+            else:
+                texto = causal if causal != CAUSAL_OTRA else ""
+                texto = ". ".join(t for t in (texto, detalle) if t)
+                ejecutar([r], "devolver", observacion=texto, datos={"causal": causal})
 
 
 def form_motivo(r, accion, etiqueta):
@@ -1483,9 +1584,12 @@ def pagina_consulta():
                on_select="rerun", selection_mode="single-row", key=clave_tabla("tabla_consulta", v))
     c1, c2 = st.columns(2)
     c1.download_button(f"Descargar Excel formato plantilla ({len(v)} filas)", generar_excel(v),
-                       file_name=f"actores_{datetime.now():%Y%m%d}.xlsx", use_container_width=True)
-    c2.download_button("Descargar CSV con todos los campos", v.drop(columns=["correo_solicitante"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
-                       file_name=f"actores_completo_{datetime.now():%Y%m%d}.csv", use_container_width=True)
+                       file_name=f"actores_{datetime.now():%Y%m%d}.xlsx", use_container_width=True,
+                       on_click=registrar_descarga, args=(f"Consulta general en Excel ({len(v)} filas)",))
+    c2.download_button("Descargar CSV con todos los campos",
+                       df_seguro(v.drop(columns=["correo_solicitante"], errors="ignore")).to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"actores_completo_{datetime.now():%Y%m%d}.csv", use_container_width=True,
+                       on_click=registrar_descarga, args=(f"Consulta general en CSV ({len(v)} filas)",))
     elegidas = filas_elegidas(ev, v)
     if elegidas:
         r = v.iloc[elegidas[0]].to_dict()
@@ -1595,6 +1699,8 @@ def pagina_carga_masiva():
             with st.expander("Detalle técnico"):
                 st.code(f"{type(e).__name__}: {e}")
             return
+        bit.registrar(store, USUARIO["usuario"], bit.CARGA_MASIVA,
+                      f"{archivo.name}: {len(nuevas)} nuevo(s), {n_act} actualizado(s)")
         refrescar()
         st.success("Listo: " + " y ".join(
             ([f"se cargaron {len(nuevas)} actores nuevos (lote {nuevas[0]['lote']})"] if nuevas else [])
@@ -1612,6 +1718,7 @@ def pagina_usuarios():
                    "asigna una contraseña temporal que debes entregarles.")
         if st.button("Borrar correos guardados ahora"):
             temporales = borrar_correos_pendientes(store, u, SAL)
+            bit.registrar(store, USUARIO["usuario"], bit.CORREOS_BORRADOS, f"{len(temporales)} usuario(s)")
             refrescar()
             st.success("Correos borrados. Entrega a cada persona su usuario y su contraseña temporal "
                        "(se muestran una sola vez):")
@@ -1640,6 +1747,8 @@ def pagina_usuarios():
                     st.error("Ese nombre de usuario ya existe.")
                 else:
                     temporal = nuevo_usuario(store, usuario, nombre, roles, SAL)
+                    bit.registrar(store, USUARIO["usuario"], bit.USUARIO_CREADO,
+                                  f"{normalizar_usuario(usuario)} con roles: {';'.join(roles)}")
                     refrescar()
                     st.success(f"Usuario **{normalizar_usuario(usuario)}** creado. Contraseña temporal "
                                "(se muestra una sola vez):")
@@ -1658,6 +1767,9 @@ def pagina_usuarios():
             activo = st.selectbox("Activo", ["SI", "NO"], index=0 if actual["activo"] == "SI" else 1)
             if st.form_submit_button("Guardar cambios"):
                 store.update(TAB_USUARIOS, "usuario", usuario, {"roles": ";".join(roles), "activo": activo})
+                bit.registrar(store, USUARIO["usuario"], bit.USUARIO_MODIFICADO,
+                              f"{usuario}: roles «{actual['roles']}» → «{';'.join(roles)}»; "
+                              f"activo {actual['activo']} → {activo}")
                 refrescar()
                 st.success("Guardado.")
                 st.rerun()
@@ -1666,10 +1778,73 @@ def pagina_usuarios():
                        "Restablecer la contraseña también lo desbloquea.")
         if st.button("Restablecer contraseña de este usuario"):
             temporal = restablecer_clave(store, usuario, SAL)
+            bit.registrar(store, USUARIO["usuario"], bit.CLAVE_RESTABLECIDA, f"Usuario {usuario}")
             refrescar()
             st.success("Contraseña temporal (se muestra una sola vez):")
             st.code(temporal, language=None)
             st.caption("Entrégasela por un canal privado. Al entrar deberá crear una nueva.")
+
+
+def respaldo_zip() -> bytes:
+    """Copia completa de la hoja (todas las pestañas) en un .zip de CSV. Las contraseñas cifradas no se incluyen."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for tab in TABS:
+            df = store.read(tab)
+            if tab == TAB_USUARIOS:
+                df = df.drop(columns=["pin_hash", "correo"], errors="ignore")
+            z.writestr(f"{tab}.csv", df_seguro(df).to_csv(index=False).encode("utf-8-sig"))
+        z.writestr("LEAME.txt", (f"Respaldo del sistema Creación de Actores ({VERSION_SISTEMA})\n"
+                                 f"Generado: {ahora()} por {USUARIO['usuario']}\n"
+                                 "Contiene una copia de cada pestaña de la hoja de Google en formato CSV.\n"
+                                 "No contiene contraseñas. Guárdelo en una ubicación institucional con acceso "
+                                 "restringido y aplique la política de retención de la entidad.\n").encode("utf-8"))
+    return buf.getvalue()
+
+
+def pagina_auditoria():
+    encabezado("Auditoría y respaldo", "Registro de seguridad del sistema y copia completa de la información.")
+    t1, t2 = st.tabs(["Bitácora de seguridad", "Respaldo de la información"])
+    with t1:
+        st.caption("Cada ingreso, intento fallido, bloqueo, cierre de sesión, cambio de contraseña, gestión de "
+                   "usuarios, carga masiva y descarga de datos queda aquí con fecha y usuario. El sistema solo agrega "
+                   "filas: no las edita ni las borra. Los cambios a cada solicitud siguen en su Historial.")
+        b = store.read(TAB_BITACORA)
+        if b.empty:
+            st.info("Todavía no hay eventos registrados.")
+        else:
+            b = b.sort_values("fecha", ascending=False)
+            c1, c2, c3 = st.columns(3)
+            eventos = c1.multiselect("Evento", sorted(b["evento"].dropna().unique()))
+            usuarios_b = c2.multiselect("Usuario", sorted(b["usuario"].dropna().unique()))
+            solo_rech = c3.toggle("Solo rechazados", help="Intentos fallidos, bloqueos y acciones no permitidas.")
+            if eventos:
+                b = b[b["evento"].isin(eventos)]
+            if usuarios_b:
+                b = b[b["usuario"].isin(usuarios_b)]
+            if solo_rech:
+                b = b[b["resultado"] != "OK"]
+            m = st.columns(3)
+            m[0].metric("Eventos", len(b))
+            m[1].metric("Ingresos fallidos", int((b["evento"] == bit.INGRESO_FALLIDO).sum()))
+            m[2].metric("Bloqueos", int((b["evento"] == bit.BLOQUEO).sum()))
+            tabla(b[["fecha", "usuario", "evento", "detalle", "resultado"]])
+            st.download_button(f"Descargar bitácora en CSV ({len(b)} filas)",
+                               df_seguro(b).to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"bitacora_{datetime.now():%Y%m%d}.csv",
+                               on_click=registrar_descarga, args=(f"Bitácora en CSV ({len(b)} filas)",))
+    with t2:
+        st.caption("Descarga una copia de todas las pestañas de la hoja (solicitudes, historial, usuarios sin "
+                   "contraseñas, avisos, borradores y bitácora). Guárdala en una carpeta institucional con acceso "
+                   "restringido, según la política de copias de respaldo de la entidad.")
+        if st.button("Preparar respaldo", icon=":material/backup:"):
+            st.session_state.respaldo = respaldo_zip()
+        if st.session_state.get("respaldo"):
+            st.download_button("Descargar respaldo (.zip)", st.session_state.respaldo, type="primary",
+                               file_name=f"respaldo_creacion_actores_{datetime.now():%Y%m%d_%H%M}.zip",
+                               on_click=lambda: (bit.registrar(store, USUARIO["usuario"], bit.RESPALDO,
+                                                               "Todas las pestañas"),
+                                                 st.session_state.pop("respaldo", None)))
 
 
 # ---------------------------------------------------------------------------
@@ -1805,6 +1980,7 @@ if ROL_ADMIN in ROLES_U:
     secciones["Administración"] = [
         st.Page(pagina_usuarios, title="Usuarios", icon=":material/group:", url_path="usuarios"),
         st.Page(pagina_carga_masiva, title="Carga masiva", icon=":material/upload_file:", url_path="carga-masiva"),
+        st.Page(pagina_auditoria, title="Auditoría y respaldo", icon=":material/verified_user:", url_path="auditoria"),
     ]
 
 def sin_acceso():
@@ -1841,6 +2017,9 @@ with st.sidebar:
             if st.form_submit_button("Cambiar contraseña"):
                 err = [] if verificar_clave(store.read(TAB_USUARIOS), USUARIO["usuario"], p0, SAL) else [
                     "La contraseña actual no es correcta."]
+                if err:
+                    bit.registrar(store, USUARIO["usuario"], bit.CAMBIO_CLAVE, "Contraseña actual incorrecta",
+                                  "Rechazado")
                 err += errores_clave(p1, USUARIO["usuario"])
                 if p1 != p2:
                     err.append("Las dos contraseñas nuevas no coinciden.")
@@ -1848,10 +2027,12 @@ with st.sidebar:
                     st.error("\n".join(f"- {e}" for e in err))
                 else:
                     cambiar_clave(store, USUARIO["usuario"], p1, SAL)
+                    bit.registrar(store, USUARIO["usuario"], bit.CAMBIO_CLAVE, "Desde el menú lateral")
                     st.session_state.ficha_ts = 0  # la ficha anterior deja de servir: se crea una nueva
                     refrescar()
                     st.success("Contraseña cambiada.")
     if st.button("Cerrar sesión", use_container_width=True, icon=":material/logout:"):
         cerrar_sesion()
+    st.caption(f"Creación de Actores · {VERSION_SISTEMA}")
 
 nav.run()
